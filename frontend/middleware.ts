@@ -14,7 +14,7 @@ export async function middleware(request: NextRequest) {
 
   if (
     !sessionCookie &&
-    (pathname.startsWith("/dashboard") || pathname.startsWith("/create"))
+    pathname.startsWith("/dashboard")
   ) {
     return NextResponse.redirect(new URL("/login", request.url));
   }

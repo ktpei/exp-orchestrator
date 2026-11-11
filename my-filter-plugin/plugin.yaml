@@ -1,0 +1,25 @@
+apiVersion: corelink.plugins/v1alpha1
+kind: Plugin
+name: my-filter-plugin
+version: 1.0.0
+image: registry.example.org/corelink/my-filter-plugin:1.0.0
+inputs:
+  input_data:
+    schema: corelink.my-filter-plugin/v1
+    encoding: application/json
+    required: true
+outputs:
+  output_data:
+    schema: corelink.my-filter-plugin/v1
+    encoding: application/json
+parameters:
+  multiplier: 1.0
+resources:
+  cpu: 1.0
+  memoryMiB: 256
+  gpuCount: 0
+processing:
+  queueMessages: 16
+  queueBytes: 1048576
+  overflow: fail
+  state: stateless

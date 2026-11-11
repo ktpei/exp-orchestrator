@@ -1,0 +1,19 @@
+apiVersion: corelink.plugins/v1alpha1
+kind: AppTemplate
+name: scale-demo
+version: 1.0.0
+inputs:
+  sensor:
+    schema: corelink.example.numeric-reading/1
+    encoding: application/json
+plugins:
+  scaler:
+    plugin: numeric-scale@1.0.0
+    parameters:
+      factor: 2
+connections:
+  - from: inputs.sensor
+    to: scaler.reading
+outputs:
+  result:
+    from: scaler.scaled

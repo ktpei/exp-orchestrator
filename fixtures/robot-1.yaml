@@ -1,0 +1,7 @@
+apiVersion: corelink.plugins/v1alpha1
+kind: AppBindings
+server: lab-corelink
+inputs:
+  sensor:
+    workspace: robot-1-sensors
+    streamId: 1234

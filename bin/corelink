@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Corelink CLI launcher
+TARGET="${BASH_SOURCE[0]}"
+while [ -L "$TARGET" ]; do
+    DIR="$(cd -P "$(dirname "$TARGET")" >/dev/null 2>&1 && pwd)"
+    TARGET="$(readlink "$TARGET")"
+    [[ $TARGET != /* ]] && TARGET="$DIR/$TARGET"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$TARGET")" >/dev/null 2>&1 && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
+VENV_PYTHON="$REPO_DIR/backend/.venv/bin/python3"
+
+if [ ! -f "$VENV_PYTHON" ]; then
+    echo "Error: Python venv not found at $VENV_PYTHON"
+    exit 1
+fi
+
+export PYTHONPATH="$REPO_DIR/backend:$PYTHONPATH"
+exec "$VENV_PYTHON" "$REPO_DIR/corelink_cli/cli.py" "$@"

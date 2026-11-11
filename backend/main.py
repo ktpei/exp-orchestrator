@@ -34,6 +34,9 @@ async def _lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=_lifespan)
 
+from app_controller import router as app_controller_router
+app.include_router(app_controller_router)
+
 # In-memory store of deployment plans keyed by short deployment ID
 deployments: Dict[str, dict] = {}
 

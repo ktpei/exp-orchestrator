@@ -1,0 +1,25 @@
+apiVersion: corelink.plugins/v1alpha1
+kind: Plugin
+name: numeric-scale
+version: 1.0.0
+image: registry.example.org/corelink/numeric-scale:1.0.0
+inputs:
+  reading:
+    schema: corelink.example.numeric-reading/1
+    encoding: application/json
+    required: true
+outputs:
+  scaled:
+    schema: corelink.example.numeric-reading/1
+    encoding: application/json
+parameters:
+  factor: 2
+resources:
+  cpu: 1.0
+  memoryMiB: 256
+  gpuCount: 0
+processing:
+  queueMessages: 16
+  queueBytes: 1048576
+  overflow: fail
+  state: stateless
