@@ -10,8 +10,9 @@ Handles:
 from __future__ import annotations
 
 import datetime
+import os
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
@@ -25,6 +26,80 @@ from app_schemas import (
 from executors import ContainerSpec, get_executor
 
 router = APIRouter(prefix="/api/v1", tags=["App Controller"])
+
+# ---------------------------------------------------------------------------
+# Runtime launch contract (v0)
+#
+# Source of truth: corelink-plugins docs/runtime-cli-contract.md (2026-10-26),
+# as read by examples/numeric_scale/corelink_plugin.py. The plugin runtime
+# reads exactly these settings; the controller must not invent other names.
+#
+# v0 covers plugins with exactly one input and one output. Input stream IDs
+# must be the actual Corelink sender ID, never a guessed name. Output stream
+# IDs are assigned by the server and reported in the runtime's `ready` event.
+# ---------------------------------------------------------------------------
+
+# Corelink endpoint settings the controller passes through from its own env.
+_CONTROLLER_CORELINK_SETTINGS = ("CORELINK_HOST", "CORELINK_PORT", "CORELINK_CA_FILE")
+
+# Settings the runtime refuses to start without.
+_REQUIRED_LAUNCH_SETTINGS = (
+    "CORELINK_HOST",
+    "CORELINK_PORT",
+    "CORELINK_APP_TOKEN",
+    "CORELINK_INPUT_WORKSPACE",
+    "CORELINK_INPUT_STREAM_ID",
+    "CORELINK_OUTPUT_WORKSPACE",
+)
+
+# Never returned in status responses or logs.
+_SECRET_LAUNCH_SETTINGS = ("CORELINK_APP_TOKEN",)
+
+# Plugin parameters become CORELINK_<NAME>; these names are reserved.
+_RESERVED_PARAMETER_NAMES = {
+    name[len("CORELINK_"):]
+    for name in _REQUIRED_LAUNCH_SETTINGS + _CONTROLLER_CORELINK_SETTINGS
+}
+
+
+def build_launch_env(
+    alias: str,
+    plugin: Dict[str, Any],
+    connections: List[Dict[str, Any]],
+    streams_by_port: Dict[str, Any],
+    output_workspace: str,
+) -> Tuple[Dict[str, str], List[str]]:
+    """Build one plugin's launch settings per the v0 runtime contract.
+
+    Returns (env, missing_required_settings).
+    """
+    env: Dict[str, str] = {}
+    for name, value in plugin["parameters"].items():
+        env[f"CORELINK_{str(name).upper()}"] = str(value)
+
+    for name in _CONTROLLER_CORELINK_SETTINGS:
+        value = os.environ.get(name)
+        if value:
+            env[name] = value
+
+    # CORELINK_APP_TOKEN is deliberately not set: per-instance app-token
+    # provisioning (and its grants) is not implemented yet.
+
+    for conn in connections:
+        if conn["to"].startswith(f"{alias}."):
+            source = streams_by_port.get(conn["from"])
+            if source is not None and source.get("streamId") is not None:
+                env["CORELINK_INPUT_WORKSPACE"] = str(source["workspace"])
+                env["CORELINK_INPUT_STREAM_ID"] = str(source["streamId"])
+
+    env["CORELINK_OUTPUT_WORKSPACE"] = output_workspace
+
+    missing = [name for name in _REQUIRED_LAUNCH_SETTINGS if name not in env]
+    return env, missing
+
+
+def _redact_launch_env(env: Dict[str, str]) -> Dict[str, str]:
+    return {k: ("<redacted>" if k in _SECRET_LAUNCH_SETTINGS else v) for k, v in env.items()}
 
 # In-memory Plugin Registry: (name, version) -> PluginManifest
 _plugin_registry: Dict[str, PluginManifest] = {}
@@ -160,6 +235,21 @@ async def plan_app(payload: PlanRequest) -> AppPlanResult:
         total_cpu += p.resources.cpu
         total_mem += p.resources.memoryMiB
 
+        # Runtime launch contract v0: exactly one input and one output.
+        if len(p.inputs) != 1 or len(p.outputs) != 1:
+            errors.append(
+                f"Plugin '{alias}' has {len(p.inputs)} input(s) and {len(p.outputs)} output(s); "
+                "runtime launch contract v0 supports exactly one input and one output."
+            )
+        reserved = sorted(
+            name for name in resolved_plugins[alias]["parameters"]
+            if str(name).upper() in _RESERVED_PARAMETER_NAMES
+        )
+        if reserved:
+            errors.append(
+                f"Plugin '{alias}' parameter(s) {reserved} collide with reserved runtime launch settings."
+            )
+
     # 2. Validate connections & schema compatibility
     resolved_conns: List[Dict[str, Any]] = []
     for conn in tmpl.connections:
@@ -211,6 +301,13 @@ async def plan_app(payload: PlanRequest) -> AppPlanResult:
                 errors.append(f"Schema mismatch on {conn.from_port} ({src_schema}) -> {conn.to_port} ({dst_schema})")
             if src_encoding != dst_encoding:
                 warnings.append(f"Encoding mismatch on {conn.from_port} ({src_encoding}) -> {conn.to_port} ({dst_encoding})")
+
+        if src_node in resolved_plugins and dst_node in resolved_plugins:
+            warnings.append(
+                f"{conn.from_port} -> {conn.to_port}: the upstream sender ID is only known after "
+                f"'{src_node}' reports ready, and ready-gated launch ordering is not implemented, "
+                f"so '{dst_node}' cannot be launched yet."
+            )
 
         resolved_conns.append({
             "from": conn.from_port,
@@ -271,17 +368,17 @@ async def run_app(payload: RunRequest):
                 "direction": "in",
             }
 
-    # Outputs
+    # Outputs: the server assigns the actual stream ID when the plugin creates
+    # its sender; the runtime reports it in its `ready` event. Not known here.
     outputs_map: Dict[str, Any] = {}
     for out_name, out_ref in payload.template.outputs.items():
-        assigned_stream_id = f"stream-{uuid.uuid4().hex[:6]}"
         streams_by_port[f"outputs.{out_name}"] = {
             "workspace": workspace_name,
-            "streamId": assigned_stream_id,
+            "streamId": None,
             "direction": "out",
         }
         outputs_map[out_name] = {
-            "streamId": assigned_stream_id,
+            "streamId": None,
             "workspace": workspace_name,
             "from": out_ref.from_port,
         }
@@ -297,30 +394,19 @@ async def run_app(payload: RunRequest):
         executor = None
 
     for alias, p_info in plan.resolved_plugins.items():
-        env_vars = {
-            "INSTANCE_ID": instance_id,
-            "NODE_ID": alias,
-            "WORKSPACE": workspace_name,
-        }
-        for k, v in p_info["parameters"].items():
-            env_vars[str(k).upper()] = str(v)
-
-        # Wire inputs & outputs
-        for conn in plan.resolved_connections:
-            if conn["to"].startswith(f"{alias}."):
-                port = conn["to"].split(".", 1)[1]
-                src = conn["from"]
-                stream_id = streams_by_port.get(src, {}).get("streamId", f"stream-{src.replace('.', '_')}")
-                env_vars[f"IN_{port.upper()}_STREAM_ID"] = str(stream_id)
-            if conn["from"].startswith(f"{alias}."):
-                port = conn["from"].split(".", 1)[1]
-                stream_id = f"stream-{alias}_{port}"
-                env_vars[f"OUT_{port.upper()}_STREAM_ID"] = str(stream_id)
-                streams_by_port[f"{alias}.{port}"] = {"workspace": workspace_name, "streamId": stream_id}
+        env_vars, missing = build_launch_env(
+            alias, p_info, plan.resolved_connections, streams_by_port, workspace_name
+        )
+        for out_port in p_info["outputs"]:
+            streams_by_port[f"{alias}.{out_port}"] = {"workspace": workspace_name, "streamId": None}
 
         container_id = None
         status_val = "ready"
-        if executor and hasattr(executor, "start"):
+        if missing:
+            # The runtime exits nonzero without these; don't launch a container
+            # that is certain to fail.
+            status_val = "blocked"
+        elif executor and hasattr(executor, "start"):
             spec = ContainerSpec(
                 node_id=f"{instance_id[-6:]}-{alias[:5]}",
                 image=p_info["image"],
@@ -342,17 +428,21 @@ async def run_app(payload: RunRequest):
             "container_id": container_id,
             "cpu": p_info["resources"]["cpu"],
             "memoryMiB": p_info["resources"]["memoryMiB"],
-            "env": env_vars,
+            "env": _redact_launch_env(env_vars),
+            "missing_launch_settings": missing,
             "messages_in": 0,
             "messages_out": 0,
         }
+
+    blocked = sorted(a for a, p in plugins_status.items() if p["status"] == "blocked")
+    instance_status = "failed" if blocked else "ready"
 
     # 4. Store active record
     record = {
         "instance_id": instance_id,
         "template_name": payload.template.name,
         "template_version": payload.template.version,
-        "status": "ready",
+        "status": instance_status,
         "created_at": now_str,
         "executor": payload.executor,
         "workspace": workspace_name,
@@ -363,10 +453,18 @@ async def run_app(payload: RunRequest):
     }
     _app_instances[instance_id] = record
 
+    if blocked:
+        message = (
+            f"App instance '{instance_id}' not launched: plugin(s) {blocked} are missing "
+            "required runtime launch settings (see status)."
+        )
+    else:
+        message = f"App instance '{instance_id}' created and ready"
+
     return {
-        "message": f"App instance '{instance_id}' created and ready",
+        "message": message,
         "instance_id": instance_id,
-        "status": "ready",
+        "status": instance_status,
         "workspace": workspace_name,
         "outputs": outputs_map,
         "containers": containers_started,

@@ -346,21 +346,36 @@ def app_run(ctx, template_file: str, bindings: Optional[str], executor: str, wai
     resp = _http_request("/api/v1/apps/run", method="POST", data=payload, controller_url=controller_url)
 
     inst_id = resp["instance_id"]
+    if resp.get("status") == "failed":
+        console.print(f"[bold red]✘ {resp.get('message', 'App instance failed to launch')}[/bold red]")
+        status_resp = _http_request(f"/api/v1/apps/{inst_id}/status", method="GET", controller_url=controller_url)
+        for alias, p in status_resp.get("plugins", {}).items():
+            if p.get("missing_launch_settings"):
+                console.print(f"  • [bold]{alias}[/bold] missing: {', '.join(p['missing_launch_settings'])}")
+        sys.exit(1)
+
     console.print(f"[bold green]✔ Instance '{inst_id}' created![/bold green] (Workspace: {resp['workspace']})")
 
+    final_status = resp.get("status")
     if wait:
         with console.status("[bold green]Waiting for plugin containers and Corelink streams to become READY..."):
             for _ in range(10):
                 status_resp = _http_request(f"/api/v1/apps/{inst_id}/status", method="GET", controller_url=controller_url)
-                if status_resp.get("status") == "ready":
+                final_status = status_resp.get("status")
+                if final_status == "ready":
                     break
                 time.sleep(1)
+
+    if final_status != "ready":
+        console.print(f"\n[bold red]✘ App instance '{inst_id}' is {str(final_status).upper()}, not READY.[/bold red]")
+        sys.exit(1)
 
     console.print(f"\n[bold green]✔ App instance '{inst_id}' is READY![/bold green]")
     if resp.get("outputs"):
         console.print("\n[bold]Published Outputs:[/bold]")
         for out_name, out_info in resp["outputs"].items():
-            console.print(f"  • [bold yellow]{out_name}[/bold yellow] ──► Stream ID: [bold cyan]{out_info['streamId']}[/bold cyan] (Workspace: {out_info['workspace']})")
+            stream_id = out_info["streamId"] if out_info["streamId"] is not None else "assigned by server at plugin ready"
+            console.print(f"  • [bold yellow]{out_name}[/bold yellow] ──► Stream ID: [bold cyan]{stream_id}[/bold cyan] (Workspace: {out_info['workspace']})")
 
     console.print(f"\nTo view status: [bold]corelink app status {inst_id}[/bold]")
     console.print(f"To stop app:    [bold]corelink app stop {inst_id}[/bold]")
