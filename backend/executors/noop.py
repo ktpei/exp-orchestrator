@@ -16,7 +16,8 @@ class NoopExecutor(Executor):
             status="simulated",
         )
 
-    async def stop(self, container_id: str) -> bool:
+    async def stop(self, container_id: str, grace_seconds: int = 0,
+                   remove: bool = True) -> bool:
         return True
 
     async def status(self, container_id: str) -> ContainerStatus:

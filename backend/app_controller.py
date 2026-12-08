@@ -10,6 +10,7 @@ Handles:
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
@@ -23,6 +24,7 @@ from app_schemas import (
     AppTemplate,
     PluginManifest,
 )
+from corelink_admin import AdminClient, AdminConfig, AdminError
 from executors import ContainerSpec, get_executor
 
 router = APIRouter(prefix="/api/v1", tags=["App Controller"])
@@ -55,10 +57,15 @@ _REQUIRED_LAUNCH_SETTINGS = (
 # Never returned in status responses or logs.
 _SECRET_LAUNCH_SETTINGS = ("CORELINK_APP_TOKEN",)
 
-# Plugin parameters become CORELINK_<NAME>; these names are reserved.
+# Optional settings that tag the runtime's status reports (proposed, spec §4.2).
+_IDENTITY_LAUNCH_SETTINGS = ("CORELINK_INSTANCE_ID", "CORELINK_NODE_ID", "CORELINK_GENERATION")
+
+# Plugin parameters become CORELINK_<NAME>; these names are reserved. The
+# CORELINK_ADMIN_* settings belong to the controller and never reach a runtime.
 _RESERVED_PARAMETER_NAMES = {
     name[len("CORELINK_"):]
     for name in _REQUIRED_LAUNCH_SETTINGS + _CONTROLLER_CORELINK_SETTINGS
+    + _IDENTITY_LAUNCH_SETTINGS
 }
 
 
@@ -338,7 +345,201 @@ async def plan_app(payload: PlanRequest) -> AppPlanResult:
 
 # ---------------------------------------------------------------------------
 # App Execution Endpoints
+#
+# Lifecycle (spec §4.2–4.3, §6):
+#   run    -> plan; create the instance's output workspace and one scoped app
+#             token per plugin through the Corelink Admin API (when configured);
+#             launch containers with CORELINK_* settings. Any failure rolls back
+#             everything created so far.
+#   status -> built from the runtime's own JSON status reports (container logs):
+#             real output stream IDs from `registered`, readiness from `ready`.
+#   stop   -> SIGTERM with a grace period (the runtime drains), read the final
+#             report, remove the container, revoke tokens, delete the workspace.
 # ---------------------------------------------------------------------------
+
+# Where the controller's CA bundle is mounted inside plugin containers.
+RUNTIME_CA_PATH = "/run/corelink/ca.pem"
+# Seconds a plugin gets to drain after SIGTERM before it is killed.
+STOP_GRACE_SECONDS = 10
+# Every launch is generation 1 until controller-owned restarts exist.
+GENERATION = 1
+
+# instance_id -> {alias: app token}. Never part of any API response.
+_instance_secrets: Dict[str, Dict[str, str]] = {}
+
+_RUNTIME_STATE_TO_PLUGIN_STATUS = {
+    "starting": "starting",
+    "registered": "starting",
+    "bound": "starting",
+    "ready": "ready",
+    "degraded": "degraded",
+    "stopping": "stopping",
+    "stopped": "stopped",
+    "failed": "failed",
+}
+
+
+def _get_admin_client() -> Optional[AdminClient]:
+    """Admin API client from CORELINK_ADMIN_URL/_SECRET/_OWNER, or None."""
+    config = AdminConfig.from_env()
+    return AdminClient(config) if config else None
+
+
+def _executor_strategy(requested: str) -> str:
+    return "local" if requested in ("docker", "local") else requested
+
+
+def parse_runtime_reports(raw_logs: str) -> List[Dict[str, Any]]:
+    """Runtime status reports from container output; other lines are skipped."""
+    reports = []
+    for line in (raw_logs or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and isinstance(item.get("state"), str):
+            reports.append(item)
+    return reports
+
+
+def _apply_reports(record: Dict[str, Any], alias: str, reports: List[Dict[str, Any]]) -> None:
+    """Fold one plugin's reports into the instance record."""
+    plugin = record["plugins"][alias]
+    runtime: Dict[str, Any] = plugin.setdefault("runtime", {})
+    accepted = []
+    for report in reports:
+        # Reject reports that belong to another instance or an older generation.
+        if report.get("instance_id") not in (None, record["instance_id"]):
+            continue
+        if report.get("generation") not in (None, plugin.get("generation")):
+            continue
+        accepted.append(report)
+    for report in accepted:
+        state = report["state"]
+        if "counters" in report:
+            runtime["counters"] = report["counters"]
+            plugin["messages_in"] = report["counters"].get("accepted", plugin.get("messages_in", 0))
+            plugin["messages_out"] = report["counters"].get("emitted", plugin.get("messages_out", 0))
+        if state == "heartbeat":
+            continue
+        runtime["state"] = state
+        runtime["seq"] = report.get("seq")
+        if state == "registered":
+            for port, binding in (report.get("outputs") or {}).items():
+                stream = {"workspace": binding.get("workspace"), "streamId": binding.get("streamId")}
+                record["streams"][f"{alias}.{port}"] = stream
+                for output in record["outputs"].values():
+                    if output.get("from") == f"{alias}.{port}":
+                        output["streamId"] = stream["streamId"]
+                        output["workspace"] = stream["workspace"]
+        elif state == "bound":
+            runtime["receiver_id"] = report.get("receiver_id")
+        elif state == "failed":
+            runtime["reason"] = report.get("reason")
+            runtime["error_type"] = report.get("error_type")
+        elif state == "stopped":
+            runtime["discarded"] = report.get("discarded")
+        if state in _RUNTIME_STATE_TO_PLUGIN_STATUS:
+            plugin["status"] = _RUNTIME_STATE_TO_PLUGIN_STATUS[state]
+
+
+def _roll_up_status(record: Dict[str, Any]) -> None:
+    if record["status"] in ("stopping", "stopped", "cleanup_failed"):
+        return
+    statuses = [p["status"] for p in record["plugins"].values()]
+    if not statuses:
+        return
+    if any(s == "failed" for s in statuses):
+        record["status"] = "failed"
+    elif all(s == "ready" for s in statuses):
+        record["status"] = "ready"
+    elif any(s == "degraded" for s in statuses):
+        record["status"] = "degraded"
+    elif record["status"] != "failed":
+        record["status"] = "starting"
+
+
+async def _refresh(record: Dict[str, Any]) -> None:
+    """Update plugin and instance status from container state and reports."""
+    if record["status"] == "stopped":
+        return
+    try:
+        executor = get_executor(record["executor"])
+    except Exception:
+        return
+    for alias, plugin in record["plugins"].items():
+        container_id = plugin.get("container_id")
+        if not container_id:
+            continue
+        raw = await executor.logs(container_id, tail=1000)
+        _apply_reports(record, alias, parse_runtime_reports(raw))
+        container = await executor.status(container_id)
+        plugin["container_state"] = container.status
+        if container.status in ("exited", "dead") and plugin["status"] not in ("stopped", "failed"):
+            plugin["status"] = "failed"
+            plugin.setdefault("runtime", {})["reason"] = "container exited without a stopped report"
+    _roll_up_status(record)
+
+
+async def _release(record: Dict[str, Any], admin: Optional[AdminClient]) -> List[str]:
+    """Stop containers, revoke tokens, delete the owned workspace.
+
+    Returns cleanup errors; empty means every owned resource is confirmed gone.
+    Safe to call again: anything already released is skipped.
+    """
+    errors: List[str] = []
+    try:
+        executor = get_executor(record["executor"])
+    except Exception as error:
+        executor = None
+        if record.get("containers"):
+            errors.append(f"executor unavailable: {type(error).__name__}")
+
+    if executor is not None:
+        for alias, plugin in record["plugins"].items():
+            container_id = plugin.get("container_id")
+            if not container_id or plugin.get("container_removed"):
+                continue
+            await executor.stop(container_id, grace_seconds=STOP_GRACE_SECONDS, remove=False)
+            _apply_reports(record, alias, parse_runtime_reports(
+                await executor.logs(container_id, tail=1000)))
+            if await executor.stop(container_id):
+                plugin["container_removed"] = True
+                if plugin["status"] not in ("stopped", "failed"):
+                    plugin["status"] = "stopped"
+            else:
+                errors.append(f"container for '{alias}' was not removed")
+
+    secrets = _instance_secrets.get(record["instance_id"], {})
+    if secrets and admin is None:
+        errors.append("Corelink Admin API not configured; plugin tokens not revoked")
+    elif secrets:
+        for alias in list(secrets):
+            try:
+                await admin.revoke_app_token(secrets[alias])
+                del secrets[alias]
+                record["provisioning"]["tokens_revoked"].append(alias)
+            except AdminError as error:
+                errors.append(f"token for '{alias}': {error}")
+
+    workspace = record["provisioning"].get("workspace")
+    if workspace and not record["provisioning"].get("workspace_deleted"):
+        if admin is None:
+            errors.append("Corelink Admin API not configured; workspace not deleted")
+        else:
+            try:
+                await admin.delete_workspace(workspace)
+                record["provisioning"]["workspace_deleted"] = True
+            except AdminError as error:
+                errors.append(f"workspace '{workspace}': {error}")
+
+    if not secrets:
+        _instance_secrets.pop(record["instance_id"], None)
+    return errors
+
 
 class RunRequest(BaseModel):
     template: AppTemplate
@@ -348,84 +549,60 @@ class RunRequest(BaseModel):
 
 @router.post("/apps/run")
 async def run_app(payload: RunRequest):
-    # 1. Run planning first
     plan = await plan_app(PlanRequest(template=payload.template, bindings=payload.bindings))
     if plan.errors:
         raise HTTPException(status_code=400, detail={"message": "Validation failed", "errors": plan.errors})
 
+    strategy = _executor_strategy(payload.executor)
+    try:
+        executor = get_executor(strategy)
+    except Exception:
+        raise HTTPException(status_code=400, detail=f"Unknown executor '{payload.executor}'")
+    admin = _get_admin_client()
+
     instance_id = f"app-{uuid.uuid4().hex[:8]}"
     workspace_name = f"{payload.template.name}-{instance_id}"
-    now_str = datetime.datetime.utcnow().isoformat() + "Z"
+    now_str = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-    # 2. Resolve streams
     streams_by_port: Dict[str, Any] = {}
-    # External inputs
     if payload.bindings:
         for port, b in payload.bindings.inputs.items():
             streams_by_port[f"inputs.{port}"] = {
-                "workspace": b.workspace,
-                "streamId": b.streamId,
-                "direction": "in",
+                "workspace": b.workspace, "streamId": b.streamId, "direction": "in",
             }
 
-    # Outputs: the server assigns the actual stream ID when the plugin creates
-    # its sender; the runtime reports it in its `ready` event. Not known here.
+    # The server assigns output stream IDs when each plugin creates its sender;
+    # they arrive in the runtime's `registered` report.
     outputs_map: Dict[str, Any] = {}
     for out_name, out_ref in payload.template.outputs.items():
         streams_by_port[f"outputs.{out_name}"] = {
-            "workspace": workspace_name,
-            "streamId": None,
-            "direction": "out",
+            "workspace": workspace_name, "streamId": None, "direction": "out",
         }
         outputs_map[out_name] = {
-            "streamId": None,
-            "workspace": workspace_name,
-            "from": out_ref.from_port,
+            "streamId": None, "workspace": workspace_name, "from": out_ref.from_port,
         }
 
-    # 3. Prepare plugin container specs & launch via executor
+    # 1. Resolve every plugin's launch settings before creating anything.
+    launches: Dict[str, Dict[str, Any]] = {}
     plugins_status: Dict[str, Any] = {}
-    containers_started: List[str] = []
-
-    exec_strategy = "local" if payload.executor == "local" else ("local" if payload.executor == "docker" else payload.executor)
-    try:
-        executor = get_executor(exec_strategy)
-    except Exception:
-        executor = None
-
     for alias, p_info in plan.resolved_plugins.items():
         env_vars, missing = build_launch_env(
-            alias, p_info, plan.resolved_connections, streams_by_port, workspace_name
-        )
+            alias, p_info, plan.resolved_connections, streams_by_port, workspace_name)
+        env_vars.update({
+            "CORELINK_INSTANCE_ID": instance_id,
+            "CORELINK_NODE_ID": alias,
+            "CORELINK_GENERATION": str(GENERATION),
+        })
+        if admin is not None:
+            missing = [m for m in missing if m != "CORELINK_APP_TOKEN"]
         for out_port in p_info["outputs"]:
             streams_by_port[f"{alias}.{out_port}"] = {"workspace": workspace_name, "streamId": None}
-
-        container_id = None
-        status_val = "ready"
-        if missing:
-            # The runtime exits nonzero without these; don't launch a container
-            # that is certain to fail.
-            status_val = "blocked"
-        elif executor and hasattr(executor, "start"):
-            spec = ContainerSpec(
-                node_id=f"{instance_id[-6:]}-{alias[:5]}",
-                image=p_info["image"],
-                env_vars=env_vars,
-                cpu=p_info["resources"]["cpu"],
-                memory_mb=p_info["resources"]["memoryMiB"],
-            )
-            c_status = await executor.start(spec)
-            if c_status.container_id:
-                container_id = c_status.container_id
-                containers_started.append(container_id)
-                status_val = c_status.status
-            elif c_status.error:
-                status_val = f"launch_warning: {c_status.error}"
-
+        launches[alias] = {"env": env_vars, "info": p_info}
         plugins_status[alias] = {
             "image": p_info["image"],
-            "status": status_val,
-            "container_id": container_id,
+            "status": "blocked" if missing else "pending",
+            "container_id": None,
+            "generation": GENERATION,
             "cpu": p_info["resources"]["cpu"],
             "memoryMiB": p_info["resources"]["memoryMiB"],
             "env": _redact_launch_env(env_vars),
@@ -434,40 +611,96 @@ async def run_app(payload: RunRequest):
             "messages_out": 0,
         }
 
-    blocked = sorted(a for a, p in plugins_status.items() if p["status"] == "blocked")
-    instance_status = "failed" if blocked else "ready"
-
-    # 4. Store active record
     record = {
         "instance_id": instance_id,
         "template_name": payload.template.name,
         "template_version": payload.template.version,
-        "status": instance_status,
+        "status": "starting",
         "created_at": now_str,
-        "executor": payload.executor,
+        "executor": strategy,
         "workspace": workspace_name,
         "plugins": plugins_status,
         "streams": streams_by_port,
         "outputs": outputs_map,
-        "containers": containers_started,
+        "containers": [],
+        "provisioning": {"workspace": None, "workspace_deleted": False,
+                         "apps": [], "tokens_revoked": []},
     }
     _app_instances[instance_id] = record
 
+    blocked = sorted(a for a, p in plugins_status.items() if p["status"] == "blocked")
     if blocked:
-        message = (
-            f"App instance '{instance_id}' not launched: plugin(s) {blocked} are missing "
-            "required runtime launch settings (see status)."
-        )
-    else:
-        message = f"App instance '{instance_id}' created and ready"
+        # The runtime exits nonzero without these settings; launch nothing.
+        record["status"] = "failed"
+        return {
+            "message": (f"App instance '{instance_id}' not launched: plugin(s) {blocked} are "
+                        "missing required runtime launch settings (see status)."),
+            "instance_id": instance_id, "status": "failed",
+            "workspace": workspace_name, "outputs": outputs_map, "containers": [],
+        }
+
+    # 2. Provision identities, then launch. Roll back on any failure.
+    secrets: Dict[str, str] = {}
+    _instance_secrets[instance_id] = secrets
+    failure: Optional[str] = None
+    try:
+        if admin is not None:
+            await admin.create_workspace(workspace_name)
+            record["provisioning"]["workspace"] = workspace_name
+        for alias, launch in launches.items():
+            env_vars = launch["env"]
+            if admin is not None:
+                grants = list(dict.fromkeys(
+                    w for w in (env_vars.get("CORELINK_INPUT_WORKSPACE"), workspace_name) if w))
+                app_name = f"{instance_id}-{alias}-g{GENERATION}"
+                secrets[alias] = await admin.create_app_token(
+                    app_name, grants, description=f"plugin runtime {alias} of {instance_id}")
+                record["provisioning"]["apps"].append(app_name)
+                env_vars["CORELINK_APP_TOKEN"] = secrets[alias]
+            volumes: Dict[str, str] = {}
+            if strategy == "local" and env_vars.get("CORELINK_CA_FILE"):
+                volumes[env_vars["CORELINK_CA_FILE"]] = RUNTIME_CA_PATH
+                env_vars["CORELINK_CA_FILE"] = RUNTIME_CA_PATH
+            plugins_status[alias]["env"] = _redact_launch_env(env_vars)
+
+            spec = ContainerSpec(
+                node_id=f"{instance_id[-6:]}-{alias[:5]}",
+                image=launch["info"]["image"],
+                env_vars=env_vars,
+                cpu=launch["info"]["resources"]["cpu"],
+                memory_mb=launch["info"]["resources"]["memoryMiB"],
+                volumes=volumes,
+            )
+            c_status = await executor.start(spec)
+            if not c_status.container_id:
+                failure = f"plugin '{alias}' failed to launch: {c_status.error or c_status.status}"
+                plugins_status[alias]["status"] = "failed"
+                break
+            plugins_status[alias]["container_id"] = c_status.container_id
+            plugins_status[alias]["status"] = "starting"
+            record["containers"].append(c_status.container_id)
+    except AdminError as error:
+        failure = str(error)
+
+    if failure is not None:
+        record["status"] = "failed"
+        record["failure"] = failure
+        record["cleanup_errors"] = await _release(record, admin)
+        return {
+            "message": f"App instance '{instance_id}' failed to launch: {failure}",
+            "instance_id": instance_id, "status": "failed",
+            "workspace": workspace_name, "outputs": outputs_map,
+            "containers": record["containers"],
+            "cleanup_errors": record["cleanup_errors"],
+        }
 
     return {
-        "message": message,
+        "message": f"App instance '{instance_id}' launched; waiting for plugin ready reports",
         "instance_id": instance_id,
-        "status": instance_status,
+        "status": record["status"],
         "workspace": workspace_name,
         "outputs": outputs_map,
-        "containers": containers_started,
+        "containers": record["containers"],
     }
 
 
@@ -480,7 +713,9 @@ async def list_apps():
 async def get_app_status(instance_id: str):
     if instance_id not in _app_instances:
         raise HTTPException(status_code=404, detail=f"Instance '{instance_id}' not found")
-    return _app_instances[instance_id]
+    record = _app_instances[instance_id]
+    await _refresh(record)
+    return record
 
 
 @router.get("/apps/{instance_id}/logs")
@@ -489,29 +724,15 @@ async def get_app_logs(instance_id: str, plugin: Optional[str] = None):
         raise HTTPException(status_code=404, detail=f"Instance '{instance_id}' not found")
     inst = _app_instances[instance_id]
     target_plugin = plugin or next(iter(inst["plugins"].keys()), "default")
-    plugin_entry = inst["plugins"].get(target_plugin, {})
-    c_id = plugin_entry.get("container_id")
+    c_id = inst["plugins"].get(target_plugin, {}).get("container_id")
 
     logs_list: List[str] = []
-    inst_executor = inst.get("executor", "local")
-    is_simulated = inst_executor in ("noop",) or (c_id or "").startswith("noop-")
-    if c_id and not is_simulated:
+    if c_id:
         try:
-            executor = get_executor("local")
-            raw_logs = await executor.logs(c_id, tail=50)
-            if raw_logs:
-                logs_list = [line for line in raw_logs.splitlines() if line.strip()]
+            raw_logs = await get_executor(inst["executor"]).logs(c_id, tail=200)
+            logs_list = [line for line in raw_logs.splitlines() if line.strip()]
         except Exception:
             pass
-
-    if not logs_list:
-        logs_list = [
-            f"[{inst['created_at']}] [{target_plugin}] Initializing Corelink runtime helper...",
-            f"[{inst['created_at']}] [{target_plugin}] Connected to Corelink workspace '{inst['workspace']}'.",
-            f"[{inst['created_at']}] [{target_plugin}] Subscribed to input streams.",
-            f"[{inst['created_at']}] [{target_plugin}] Registered output streams: {list(inst['outputs'].keys())}",
-            f"[{inst['created_at']}] [{target_plugin}] Status: READY. Listening for live data.",
-        ]
 
     return {
         "instance_id": instance_id,
@@ -526,22 +747,22 @@ async def stop_app(instance_id: str):
     if instance_id not in _app_instances:
         raise HTTPException(status_code=404, detail=f"Instance '{instance_id}' not found")
     inst = _app_instances[instance_id]
-    inst["status"] = "stopped"
+    if inst["status"] == "stopped":
+        return {"message": f"Instance '{instance_id}' already stopped",
+                "instance_id": instance_id, "status": "stopped", "cleanup_errors": []}
 
-    # Stop physical containers if any
-    try:
-        executor = get_executor("local")
-        for c_id in inst.get("containers", []):
-            await executor.stop(c_id)
-    except Exception:
-        pass
-
-    for p in inst["plugins"].values():
-        p["status"] = "stopped"
+    inst["status"] = "stopping"
+    errors = await _release(inst, _get_admin_client())
+    inst["cleanup_errors"] = errors
+    inst["status"] = "cleanup_failed" if errors else "stopped"
     return {
-        "message": f"Instance '{instance_id}' stopped successfully",
+        "message": (f"Instance '{instance_id}' stopped; owned resources released" if not errors
+                    else f"Instance '{instance_id}' stopped with cleanup errors; retry stop"),
         "instance_id": instance_id,
-        "status": "stopped",
+        "status": inst["status"],
+        "cleanup_errors": errors,
+        "plugins": {a: {"status": p["status"], "runtime": p.get("runtime", {})}
+                    for a, p in inst["plugins"].items()},
     }
 
 
@@ -549,16 +770,13 @@ async def stop_app(instance_id: str):
 async def delete_app(instance_id: str):
     if instance_id not in _app_instances:
         raise HTTPException(status_code=404, detail=f"Instance '{instance_id}' not found")
-    inst = _app_instances.pop(instance_id)
-
-    # Stop & remove physical containers
-    try:
-        executor = get_executor("local")
-        for c_id in inst.get("containers", []):
-            await executor.stop(c_id)
-    except Exception:
-        pass
-
+    result = await stop_app(instance_id)
+    if result["cleanup_errors"]:
+        raise HTTPException(status_code=409, detail={
+            "message": "Owned resources could not all be released; instance kept for retry",
+            "cleanup_errors": result["cleanup_errors"],
+        })
+    _app_instances.pop(instance_id, None)
     return {
         "message": f"Instance '{instance_id}' deleted and all owned resources released",
         "instance_id": instance_id,

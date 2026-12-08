@@ -17,6 +17,8 @@ class ContainerSpec:
     memory_mb: Optional[int] = None
     gpu: Optional[str] = None  # GPU type identifier
     ports: Dict[int, int] = field(default_factory=dict)  # container:host
+    # host path -> container path, mounted read-only (e.g. a CA bundle)
+    volumes: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -43,8 +45,14 @@ class Executor(ABC):
         ...
 
     @abstractmethod
-    async def stop(self, container_id: str) -> bool:
-        """Stop a running container. Returns True on success."""
+    async def stop(self, container_id: str, grace_seconds: int = 0,
+                   remove: bool = True) -> bool:
+        """Stop a running container. Returns True on success.
+
+        grace_seconds > 0 sends SIGTERM and waits that long before killing,
+        so the process can drain. remove=False keeps the stopped container
+        (and its logs) until a later stop() call removes it.
+        """
         ...
 
     @abstractmethod

@@ -1,5 +1,6 @@
 """Local Docker executor implementation."""
 
+import os
 import subprocess
 from typing import Optional
 
@@ -22,14 +23,19 @@ class LocalDockerExecutor(Executor):
             cmd.extend(["--memory", f"{spec.memory_mb}m"])
         for container_port, host_port in spec.ports.items():
             cmd.extend(["-p", f"{host_port}:{container_port}"])
-        for key, value in spec.env_vars.items():
-            cmd.extend(["-e", f"{key}={value}"])
+        for host_path, container_path in spec.volumes.items():
+            cmd.extend(["-v", f"{host_path}:{container_path}:ro"])
+        # Pass env by name only; docker reads values from its own environment.
+        # Values (e.g. app tokens) never appear on the command line / in ps.
+        for key in spec.env_vars:
+            cmd.extend(["-e", key])
 
         cmd.append(spec.image)
 
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=60
+                cmd, capture_output=True, text=True, timeout=60,
+                env={**os.environ, **{k: str(v) for k, v in spec.env_vars.items()}},
             )
         except subprocess.TimeoutExpired:
             return ContainerStatus(
@@ -55,14 +61,33 @@ class LocalDockerExecutor(Executor):
             error=result.stderr.strip(),
         )
 
-    async def stop(self, container_id: str) -> bool:
+    async def stop(self, container_id: str, grace_seconds: int = 0,
+                   remove: bool = True) -> bool:
         """Stop and remove a local container.
 
         `docker stop` alone leaves the container in Exited state still claiming
         the name and (sometimes) ports. The orchestrator should fully release
         the resource on teardown — `docker rm -f` is the idempotent equivalent
         of stop+rm, so use that to ensure the next deploy starts clean.
+
+        With grace_seconds > 0, `docker stop --time N` runs first so the
+        process gets SIGTERM and can drain. With remove=False the stopped
+        container is kept (its logs stay readable) until a later stop().
         """
+        if grace_seconds > 0:
+            try:
+                result = subprocess.run(
+                    ["docker", "stop", "--time", str(int(grace_seconds)), container_id],
+                    capture_output=True,
+                    timeout=int(grace_seconds) + 30,
+                )
+                if not remove:
+                    return result.returncode == 0
+            except subprocess.TimeoutExpired:
+                if not remove:
+                    return False
+        elif not remove:
+            return True
         try:
             result = subprocess.run(
                 ["docker", "rm", "-f", container_id],

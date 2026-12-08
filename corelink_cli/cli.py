@@ -50,7 +50,8 @@ def _http_request(endpoint: str, method: str = "GET", data: Optional[Dict[str, A
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
 
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        # Stop waits for plugins to drain (grace period) and for revocation.
+        with urllib.request.urlopen(req, timeout=60) as resp:
             resp_body = resp.read().decode("utf-8")
             return json.loads(resp_body) if resp_body else {}
     except urllib.error.HTTPError as e:
@@ -357,23 +358,29 @@ def app_run(ctx, template_file: str, bindings: Optional[str], executor: str, wai
     console.print(f"[bold green]✔ Instance '{inst_id}' created![/bold green] (Workspace: {resp['workspace']})")
 
     final_status = resp.get("status")
+    status_resp = resp
     if wait:
-        with console.status("[bold green]Waiting for plugin containers and Corelink streams to become READY..."):
-            for _ in range(10):
+        with console.status("[bold green]Waiting for plugin ready reports..."):
+            for _ in range(60):
                 status_resp = _http_request(f"/api/v1/apps/{inst_id}/status", method="GET", controller_url=controller_url)
                 final_status = status_resp.get("status")
-                if final_status == "ready":
+                if final_status in ("ready", "failed"):
                     break
-                time.sleep(1)
+                time.sleep(0.5)
 
     if final_status != "ready":
         console.print(f"\n[bold red]✘ App instance '{inst_id}' is {str(final_status).upper()}, not READY.[/bold red]")
+        for alias, p in status_resp.get("plugins", {}).items():
+            reason = (p.get("runtime") or {}).get("reason")
+            if reason:
+                console.print(f"  • [bold]{alias}[/bold]: {reason}")
+        console.print(f"Release its resources with: [bold]corelink app stop {inst_id}[/bold]")
         sys.exit(1)
 
     console.print(f"\n[bold green]✔ App instance '{inst_id}' is READY![/bold green]")
-    if resp.get("outputs"):
+    if status_resp.get("outputs"):
         console.print("\n[bold]Published Outputs:[/bold]")
-        for out_name, out_info in resp["outputs"].items():
+        for out_name, out_info in status_resp["outputs"].items():
             stream_id = out_info["streamId"] if out_info["streamId"] is not None else "assigned by server at plugin ready"
             console.print(f"  • [bold yellow]{out_name}[/bold yellow] ──► Stream ID: [bold cyan]{stream_id}[/bold cyan] (Workspace: {out_info['workspace']})")
 
@@ -453,7 +460,20 @@ def app_stop(ctx, instance_id: str):
     """Stop an App instance and release its compute resources."""
     controller_url = ctx.obj["CONTROLLER_URL"]
     resp = _http_request(f"/api/v1/apps/{instance_id}/stop", method="POST", controller_url=controller_url)
+    errors = resp.get("cleanup_errors") or []
+    if errors:
+        console.print(f"[bold red]✘ {resp['message']}[/bold red]")
+        for error in errors:
+            console.print(f"  • {error}")
+        sys.exit(1)
     console.print(f"[bold yellow]✔ {resp['message']}[/bold yellow]")
+    for alias, p in (resp.get("plugins") or {}).items():
+        runtime = p.get("runtime") or {}
+        counters = runtime.get("counters") or {}
+        if counters:
+            console.print(f"  • {alias}: {counters.get('accepted', 0)} in, "
+                          f"{counters.get('emitted', 0)} out, "
+                          f"{runtime.get('discarded', 0) or 0} discarded")
 
 
 @app_group.command(name="delete")
