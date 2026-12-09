@@ -31,9 +31,15 @@ class TestGetExecutor:
         ex = get_executor("ecs")
         assert isinstance(ex, ECSExecutor)
 
+    def test_returns_kubernetes(self) -> None:
+        from executors.kubernetes import KubernetesExecutor
+
+        ex = get_executor("kubernetes")
+        assert isinstance(ex, KubernetesExecutor)
+
     def test_raises_on_unknown(self) -> None:
         with pytest.raises(ValueError, match="Unknown executor strategy"):
-            get_executor("kubernetes")
+            get_executor("unknown-backend")
 
 
 class TestLocalDockerExecutor:
@@ -219,3 +225,56 @@ class TestECSExecutor:
         ex = ECSExecutor()
         with pytest.raises(NotImplementedError):
             await ex.health_check()
+
+
+class TestKubernetesExecutor:
+    @pytest.mark.asyncio
+    async def test_start_builds_pod_with_dshm_and_resources(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from executors.kubernetes import KubernetesExecutor
+        import json as _json
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["manifest"] = _json.loads(kwargs["input"])
+            return SimpleNamespace(returncode=0, stdout="pod/orch-app1-sc created\n", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        ex = KubernetesExecutor(namespace="corelink-lab")
+        spec = ContainerSpec(
+            node_id="App1_Scaler",
+            image="registry.example.org/corelink/numeric-scale:1.0.0",
+            env_vars={"PARAM_FACTOR": "3"},
+            cpu=1.5,
+            memory_mb=512,
+            gpu="1",
+            ports={8080: 8080},
+        )
+        status = await ex.start(spec)
+        assert status.status == "running"
+        assert status.container_id == "orch-app1-scaler"
+        assert "--namespace" in captured["cmd"] and "corelink-lab" in captured["cmd"]
+        c0 = captured["manifest"]["spec"]["containers"][0]
+        assert c0["resources"]["limits"]["nvidia.com/gpu"] == "1"
+        assert any(v["emptyDir"]["medium"] == "Memory" for v in captured["manifest"]["spec"]["volumes"])
+
+    @pytest.mark.asyncio
+    async def test_status_logs_and_stop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from executors.kubernetes import KubernetesExecutor
+
+        def fake_run(cmd, **kwargs):
+            if "get" in cmd:
+                return SimpleNamespace(returncode=0, stdout='{"status":{"phase":"Running"}}', stderr="")
+            if "logs" in cmd:
+                return SimpleNamespace(returncode=0, stdout="ready\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout="deleted\n", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        ex = KubernetesExecutor()
+        assert (await ex.status("orch-p1")).status == "running"
+        assert "ready" in await ex.logs("orch-p1", tail=10)
+        assert await ex.stop("orch-p1") is True
+

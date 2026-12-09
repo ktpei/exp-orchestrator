@@ -12,9 +12,14 @@ Real Time, Visual interfaces, No Bottlenecks</h1>
             <h2 className="mt-4 text-xl text-slate-900 w-[50vw] text-center">
             Eowrap is a simple, performant, & collaborative experiment orchestrator <br/>empowering researchers to setup, run, and analyze experiments in real-time.
             </h2>
-            <a href='/create' className='px-8 py-4 mt-4 rounded-xl bg-transparent text-white hover:translate-y-[-5px] bg-black transition-all duration-500 ease-in-out pointer-events-auto text-lg hover:text-xl w-[20rem] text-center'>
-                Create An Experiment
-            </a>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-4">
+              <a href='/create' className='px-8 py-4 rounded-xl text-white hover:translate-y-[-5px] bg-black transition-all duration-500 ease-in-out pointer-events-auto text-lg hover:text-xl w-[20rem] text-center'>
+                  Create An Experiment
+              </a>
+              <a href='/apps' className='px-8 py-4 rounded-xl text-black border border-black/30 bg-white/80 hover:translate-y-[-5px] transition-all duration-500 ease-in-out pointer-events-auto text-lg w-[20rem] text-center'>
+                  Apps Control Plane
+              </a>
+            </div>
         </div>
         </section>
     </AuroraBackground>

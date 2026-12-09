@@ -37,8 +37,15 @@ def get_executor(strategy: str | None = None) -> Executor:
             subnet=os.getenv("ECS_SUBNET"),
             security_group=os.getenv("ECS_SECURITY_GROUP"),
         )
+    elif strategy in ("kubernetes", "k8s"):
+        from .kubernetes import KubernetesExecutor
+
+        return KubernetesExecutor(
+            namespace=os.getenv("K8S_NAMESPACE", "default"),
+            context=os.getenv("K8S_CONTEXT") or None,
+        )
     else:
         raise ValueError(
             f"Unknown executor strategy: '{strategy}'. "
-            f"Supported: 'noop', 'local', 'ecs'"
+            f"Supported: 'noop', 'local', 'ecs', 'kubernetes'"
         )

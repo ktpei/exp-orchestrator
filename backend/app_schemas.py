@@ -8,8 +8,8 @@ Implements the contract specification for:
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Dict, List, Literal, Optional
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class PortDefinition(BaseModel):
@@ -25,12 +25,41 @@ class ResourceRequirements(BaseModel):
     memoryMiB: int = Field(256, description="Memory limit in MiB")
     gpuCount: int = Field(0, description="Number of GPUs requested")
 
+    @field_validator("cpu")
+    @classmethod
+    def _validate_cpu(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError("cpu must be > 0")
+        return v
+
+    @field_validator("memoryMiB")
+    @classmethod
+    def _validate_mem(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("memoryMiB must be > 0")
+        return v
+
+    @field_validator("gpuCount")
+    @classmethod
+    def _validate_gpu(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("gpuCount must be >= 0")
+        return v
+
 
 class ProcessingPolicy(BaseModel):
     queueMessages: int = Field(16, description="Maximum queued messages")
     queueBytes: int = Field(1048576, description="Maximum queued bytes (1 MiB)")
-    overflow: str = Field("fail", description="Overflow policy: fail or drop_oldest")
-    state: str = Field("stateless", description="Statefulness: stateless or stateful")
+    overflow: Literal["fail", "drop_oldest"] = Field("fail", description="Overflow policy: fail or drop_oldest")
+    state: Literal["stateless", "stateful"] = Field("stateless", description="Statefulness: stateless or stateful")
+    maxSessions: int = Field(1, description="Maximum concurrent sessions supported per container")
+
+    @field_validator("queueMessages", "queueBytes", "maxSessions")
+    @classmethod
+    def _validate_positive(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError("value must be >= 1")
+        return v
 
 
 class PluginManifest(BaseModel):
@@ -40,10 +69,13 @@ class PluginManifest(BaseModel):
     kind: str = Field("Plugin")
     name: str
     version: str
+    description: str = ""
+    authors: List[str] = Field(default_factory=list)
     image: str
     inputs: Dict[str, PortDefinition] = Field(default_factory=dict)
     outputs: Dict[str, PortDefinition] = Field(default_factory=dict)
     parameters: Dict[str, Any] = Field(default_factory=dict)
+    parameter_schema: Dict[str, Any] = Field(default_factory=dict)
     resources: ResourceRequirements = Field(default_factory=ResourceRequirements)
     processing: ProcessingPolicy = Field(default_factory=ProcessingPolicy)
 
@@ -58,6 +90,8 @@ class Connection(BaseModel):
 class AppPluginRef(BaseModel):
     plugin: str = Field(..., description="Plugin reference e.g. numeric-scale@1.0.0")
     parameters: Dict[str, Any] = Field(default_factory=dict)
+    shared: bool = Field(False, description="Allow sharing a running multi-session plugin container")
+    is_active: bool = Field(True, description="Whether plugin processing is active or bypassed")
 
 
 class AppOutputRef(BaseModel):
@@ -73,6 +107,7 @@ class AppTemplate(BaseModel):
     kind: str = Field("AppTemplate")
     name: str
     version: str
+    description: str = ""
     inputs: Dict[str, PortDefinition] = Field(default_factory=dict)
     plugins: Dict[str, AppPluginRef] = Field(default_factory=dict)
     connections: List[Connection] = Field(default_factory=list)
@@ -82,6 +117,7 @@ class AppTemplate(BaseModel):
 class StreamBinding(BaseModel):
     workspace: str
     streamId: Any
+    sessionId: Optional[str] = None
 
 
 class AppBindings(BaseModel):
@@ -90,6 +126,7 @@ class AppBindings(BaseModel):
     apiVersion: str = Field("corelink.plugins/v1alpha1")
     kind: str = Field("AppBindings")
     server: str
+    sessionId: Optional[str] = None
     inputs: Dict[str, StreamBinding] = Field(default_factory=dict)
 
 
@@ -110,8 +147,47 @@ class AppInstanceStatus(BaseModel):
     template_version: str
     status: str  # starting, ready, degraded, stopping, stopped, failed
     created_at: str
+    updated_at: Optional[str] = None
     executor: str
     workspace: str
+    owner_id: str = "anonymous"
+    session_id: Optional[str] = None
+    sharing_mode: str = "dedicated"
     plugins: Dict[str, Any] = Field(default_factory=dict)
     streams: Dict[str, Any] = Field(default_factory=dict)
     outputs: Dict[str, Any] = Field(default_factory=dict)
+    containers: List[str] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+
+
+class ParameterUpdateRequest(BaseModel):
+    parameters: Dict[str, Any]
+
+
+class ParameterAnnounceRequest(BaseModel):
+    parameters: Dict[str, Any]
+    schema_info: Dict[str, Any] = Field(default_factory=dict)
+
+
+class PluginToggleRequest(BaseModel):
+    is_active: bool
+
+
+class AppEvent(BaseModel):
+    id: Optional[int] = None
+    instance_id: str
+    timestamp: str
+    level: str = "INFO"
+    event_type: str
+    message: str
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+
+class UserCreateRequest(BaseModel):
+    username: str
+    role: Literal["user", "admin"] = "user"
+
+
+class AppAclUpdateRequest(BaseModel):
+    user_id: str
+    permission: Literal["viewer", "operator", "admin"]

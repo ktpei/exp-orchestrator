@@ -8,3 +8,5 @@ dist/
 .env
 node_modules/
 plugins/corelink-plugins/
+.state/
+*.db

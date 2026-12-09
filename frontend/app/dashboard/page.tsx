@@ -119,6 +119,13 @@ export default function DashboardPage() {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            <a
+              href="/apps"
+              className="rounded border px-3 py-1.5 text-sm font-medium hover:opacity-80"
+              style={{ borderColor: "var(--line-strong)", color: "var(--ink)" }}
+            >
+              Apps Control Plane
+            </a>
             <span className="text-sm" style={{ color: "var(--ink-3)" }}>
               {session?.user?.email}
             </span>
