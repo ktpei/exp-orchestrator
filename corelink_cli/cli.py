@@ -481,6 +481,7 @@ def app_plan(ctx: click.Context, template_file: str, bindings: Optional[str]) ->
 @click.option("--executor", default="docker", type=click.Choice(["docker", "local", "kubernetes", "k8s", "noop"]), help="Execution backend")
 @click.option("--sharing-mode", default="dedicated", type=click.Choice(["dedicated", "shared", "hybrid"]), help="Container sharing strategy")
 @click.option("--transport", default="broker", type=click.Choice(["broker", "shm"]), help="Inter-plugin transport (broker or co-located shm)")
+@click.option("--broker-mode", default="core", type=click.Choice(["core", "jetstream"]), help="NATS broker mode (core or jetstream)")
 @click.option("--session-id", default=None, help="Optional session ID for multi-session routing")
 @click.option("--wait/--no-wait", default=True, help="Wait until instance is ready before returning")
 @click.pass_context
@@ -491,6 +492,7 @@ def app_run(
     executor: str,
     sharing_mode: str,
     transport: str,
+    broker_mode: str,
     session_id: Optional[str],
     wait: bool,
 ) -> None:
@@ -511,6 +513,7 @@ def app_run(
         "executor": executor,
         "sharing_mode": sharing_mode,
         "transport": transport,
+        "broker_mode": broker_mode,
         "session_id": session_id,
     }
 

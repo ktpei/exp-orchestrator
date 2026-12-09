@@ -10,6 +10,7 @@ Provides persistent, authenticated control-plane APIs for:
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import os
@@ -17,9 +18,12 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+import httpx
 import nats
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel
+
+import broker_admin
 
 from app_schemas import (
     AppAclUpdateRequest,
@@ -553,6 +557,8 @@ class RunRequest(BaseModel):
     session_id: Optional[str] = None
     transport: str = "broker"  # broker | shm (co-located pod shared memory)
     shm_dir: Optional[str] = None
+    broker_mode: str = "core"  # core | jetstream
+    wait_for_health: bool = False
 
 
 def _build_plugin_env(
@@ -565,12 +571,14 @@ def _build_plugin_env(
     plan: AppPlanResult,
     streams_by_port: Dict[str, Any],
     bindings: Optional[AppBindings],
+    broker_mode: str = "core",
 ) -> Dict[str, str]:
     env_vars: Dict[str, str] = {
         "INSTANCE_ID": instance_id,
         "NODE_ID": alias,
         "WORKSPACE": workspace,
         "SESSION_ID": session_id,
+        "BROKER_MODE": broker_mode,
         "IS_ACTIVE": "true" if p_info.get("is_active", True) else "false",
         "CONTROL_SUBJECT": f"app.{instance_id}.{_sanitize_token(alias)}.control",
         "QUEUE_MESSAGES": str(p_info["processing"]["queueMessages"]),
@@ -578,6 +586,22 @@ def _build_plugin_env(
         "QUEUE_OVERFLOW": str(p_info["processing"]["overflow"]),
         "PROCESSING_STATE": str(p_info["processing"]["state"]),
     }
+
+    if broker_mode == "jetstream":
+        env_vars["JETSTREAM_STREAM"] = f"workflow_{instance_id}"
+
+    for s3_var in (
+        "S3_ENDPOINT",
+        "S3_ACCESS_KEY",
+        "S3_SECRET_KEY",
+        "BLOB_INLINE_THRESHOLD_BYTES",
+    ):
+        val = os.getenv(s3_var, "").strip()
+        if val:
+            env_vars[s3_var] = val
+    s3_bucket = os.getenv("S3_BUCKET", "").strip()
+    if s3_bucket or os.getenv("S3_ENDPOINT"):
+        env_vars["S3_BUCKET"] = s3_bucket or f"workspace-{instance_id}"
 
     nats_url, nats_token = _resolve_nats_url(bindings, for_container=True)
     if nats_url:
@@ -607,6 +631,10 @@ def _build_plugin_env(
             default_subj = f"deploy.{instance_id}.{_sanitize_token(src)}"
             stream_id = streams_by_port.get(src, {}).get("streamId", default_subj)
             env_vars[f"IN_{port.upper()}_STREAM_ID"] = str(stream_id)
+            if broker_mode == "jetstream":
+                env_vars[f"IN_{port.upper()}_CONSUMER"] = _sanitize_token(
+                    f"plg-{instance_id}-{alias}-{port}"
+                )
             shm_name = streams_by_port.get(src, {}).get("shmChannel")
             if shm_name:
                 env_vars[f"SHM_IN_{port.upper()}"] = shm_name
@@ -630,6 +658,22 @@ async def _rollback_containers(executor: Any, owned_containers: List[str]) -> Li
         except Exception as exc:
             errors.append(f"Error stopping container '{c_id}' during rollback: {exc}")
     return errors
+
+
+async def _poll_container_health(host: str, port: int, timeout_s: float = 10.0) -> bool:
+    """Poll a plugin's HTTP /health endpoint until it returns HTTP 200 or times out."""
+    deadline = asyncio.get_running_loop().time() + timeout_s
+    url = f"http://{host}:{port}/health"
+    async with httpx.AsyncClient(timeout=1.5) as hc:
+        while asyncio.get_running_loop().time() < deadline:
+            try:
+                resp = await hc.get(url)
+                if resp.status_code == 200:
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(0.2)
+    return False
 
 
 @router.post("/apps/run")
@@ -659,6 +703,12 @@ async def run_app(
     )
     workspace_name = f"{payload.template.name}-{instance_id}"
     now_str = _utc_now()
+
+    if payload.broker_mode == "jetstream" and os.getenv("NATS_HOST"):
+        try:
+            await broker_admin.provision_deployment(instance_id, jetstream=True)
+        except broker_admin.BrokerAdminError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     streams_by_port: Dict[str, Any] = {}
     if payload.bindings:
@@ -728,10 +778,12 @@ async def run_app(
                 plan=plan,
                 streams_by_port=streams_by_port,
                 bindings=payload.bindings,
+                broker_mode=payload.broker_mode,
             )
             env_vars["SHM_DIR"] = shm_dir
             node_id = f"{instance_id[-6:]}-{alias[:5]}"
             env_vars["CONTAINER_CONTROL_SUBJECT"] = f"container.{_sanitize_token(instance_id)}.control"
+            gpu_count = int(p_info["resources"].get("gpuCount", 0) or 0)
             pod_specs.append(
                 ContainerSpec(
                     node_id=node_id,
@@ -739,6 +791,7 @@ async def run_app(
                     env_vars=env_vars,
                     cpu=p_info["resources"]["cpu"],
                     memory_mb=p_info["resources"]["memoryMiB"],
+                    gpu=str(gpu_count) if gpu_count > 0 else None,
                 )
             )
         statuses = await executor.start_pod_group(instance_id, pod_specs)
@@ -795,6 +848,7 @@ async def run_app(
                 plan=plan,
                 streams_by_port=streams_by_port,
                 bindings=payload.bindings,
+                broker_mode=payload.broker_mode,
             )
             if payload.transport == "shm":
                 env_vars["SHM_DIR"] = shm_dir
@@ -854,12 +908,14 @@ async def run_app(
                 node_id = f"{instance_id[-6:]}-{alias[:5]}"
                 container_ctrl = f"container.{_sanitize_token(node_id)}.control"
                 env_vars["CONTAINER_CONTROL_SUBJECT"] = container_ctrl
+                gpu_count = int(p_info["resources"].get("gpuCount", 0) or 0)
                 spec = ContainerSpec(
                     node_id=node_id,
                     image=p_info["image"],
                     env_vars=env_vars,
                     cpu=p_info["resources"]["cpu"],
                     memory_mb=p_info["resources"]["memoryMiB"],
+                    gpu=str(gpu_count) if gpu_count > 0 else None,
                 )
                 try:
                     c_status = await executor.start(spec)
@@ -871,6 +927,16 @@ async def run_app(
                     err_msg = c_status.error or "container start returned no container_id"
                     launch_errors.append(f"Plugin '{alias}' failed to start: {err_msg}")
                     break
+
+                if payload.wait_for_health and c_status.host and spec.ports:
+                    host_port = next(iter(spec.ports.values()))
+                    healthy = await _poll_container_health(c_status.host, host_port)
+                    if not healthy:
+                        newly_launched_containers.append(c_status.container_id)
+                        launch_errors.append(
+                            f"Plugin '{alias}' failed HTTP /health readiness check on {c_status.host}:{host_port}"
+                        )
+                        break
 
                 container_id = c_status.container_id
                 status_val = c_status.status
@@ -965,6 +1031,7 @@ async def run_app(
         "session_id": session_id,
         "sharing_mode": payload.sharing_mode,
         "transport": payload.transport,
+        "broker_mode": payload.broker_mode,
         "outputs": outputs_map,
         "containers": containers_started,
     }
@@ -1234,6 +1301,20 @@ async def list_runtime_containers():
     return get_store().list_runtime_containers()
 
 
+@router.get("/apps/{instance_id}/stream-stats")
+async def get_app_stream_stats(
+    instance_id: str,
+    principal: Dict[str, Any] = Depends(_resolve_principal),
+):
+    """Poll NATS JetStream stream & consumer lag metrics for backpressure visibility."""
+    store = get_store()
+    inst = store.get_app(instance_id)
+    if inst is None:
+        raise HTTPException(status_code=404, detail=f"Instance '{instance_id}' not found")
+    _check_app_permission(store, inst, principal, "viewer")
+    return await broker_admin.get_jetstream_stats(instance_id)
+
+
 # ---------------------------------------------------------------------------
 # Stop & Delete (with verified cleanup)
 # ---------------------------------------------------------------------------
@@ -1318,6 +1399,7 @@ async def delete_app(
     _check_app_permission(store, inst, principal, "admin")
 
     cleanup_errors = await _teardown_instance_containers(store, inst)
+    await broker_admin.unprovision_deployment(instance_id, jetstream=True)
     if cleanup_errors:
         inst["status"] = "degraded"
         inst["errors"] = cleanup_errors

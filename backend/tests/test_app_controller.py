@@ -542,3 +542,39 @@ class TestCoLocatedSharedMemoryPod:
 
         events = client.get(f"/api/v1/apps/{data['instance_id']}/events").json()["events"]
         assert any(e["event_type"] == "pod_group_started" for e in events)
+
+
+class TestJetStreamGpuS3AndHealth:
+    def test_gpu_s3_and_jetstream_env_wiring(
+        self, isolated_env, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client, fake_exec, _ = isolated_env
+        gpu_manifest = _sample_manifest("gpu-vision", "1.0.0")
+        gpu_manifest["resources"]["gpuCount"] = 2
+        assert client.post("/api/v1/plugins/register", json=gpu_manifest).status_code == 200
+
+        monkeypatch.setenv("S3_ENDPOINT", "http://127.0.0.1:9000")
+        monkeypatch.setenv("S3_ACCESS_KEY", "minioadmin")
+        monkeypatch.setenv("S3_SECRET_KEY", "minioadmin")
+        monkeypatch.setenv("BLOB_INLINE_THRESHOLD_BYTES", "1024")
+
+        tmpl = _sample_template(plugin_key="gpu-vision@1.0.0")
+        resp = client.post(
+            "/api/v1/apps/run",
+            json={"template": tmpl, "executor": "docker", "broker_mode": "jetstream"},
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["broker_mode"] == "jetstream"
+
+        spec = fake_exec.started[0]
+        assert spec.gpu == "2"
+        assert spec.env_vars["BROKER_MODE"] == "jetstream"
+        assert spec.env_vars["JETSTREAM_STREAM"] == f"workflow_{data['instance_id']}"
+        assert spec.env_vars["IN_READING_CONSUMER"].startswith(f"plg-{data['instance_id']}")
+        assert spec.env_vars["S3_ENDPOINT"] == "http://127.0.0.1:9000"
+        assert spec.env_vars["S3_BUCKET"] == f"workspace-{data['instance_id']}"
+
+        stats = client.get(f"/api/v1/apps/{data['instance_id']}/stream-stats")
+        assert stats.status_code == 200
+        assert stats.json()["stream"] == f"workflow_{data['instance_id']}"

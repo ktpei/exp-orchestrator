@@ -74,16 +74,41 @@ async def _connect():
         raise BrokerAdminError(f"nats unreachable: {e}") from e
 
 
-async def provision_deployment(deploy_id: str) -> BrokerProvisionResult:
-    """Verify the broker is reachable and return a connect block for this deploy.
+def _jetstream_enabled(flag: Optional[bool] = None) -> bool:
+    if flag is not None:
+        return flag
+    return os.getenv("NATS_JETSTREAM", "").strip().lower() in ("1", "true", "yes")
 
-    Idempotent: subjects are ephemeral so re-provisioning a deploy_id is a no-op
-    on the server side.
+
+async def provision_deployment(
+    deploy_id: str,
+    jetstream: Optional[bool] = None,
+) -> BrokerProvisionResult:
+    """Verify the broker is reachable and optionally create a JetStream stream.
+
+    When JetStream is enabled, creates a WorkQueuePolicy stream
+    ``workflow_<deploy_id>`` over ``deploy.<deploy_id>.>`` and
+    ``workspace.<deploy_id>.>`` with a 1-hour TTL.
     """
     nc = await _connect()
     try:
+        stream_name = f"workflow_{deploy_id}"
+        if _jetstream_enabled(jetstream):
+            from nats.js.api import RetentionPolicy, StreamConfig
+
+            js = nc.jetstream()
+            cfg = StreamConfig(
+                name=stream_name,
+                subjects=[f"deploy.{deploy_id}.>", f"workspace.{deploy_id}.>"],
+                retention=RetentionPolicy.WORK_QUEUE,
+                max_age=3600,
+            )
+            try:
+                await js.add_stream(cfg)
+            except Exception:
+                await js.update_stream(cfg)
         return BrokerProvisionResult(
-            workspace=f"workflow_{deploy_id}",
+            workspace=stream_name,
             host=_nats_public_host(),
             port=_nats_port(),
             token=_nats_token(),
@@ -93,10 +118,50 @@ async def provision_deployment(deploy_id: str) -> BrokerProvisionResult:
         await nc.close()
 
 
-async def unprovision_deployment(deploy_id: str) -> None:
-    """No-op for core NATS — subjects are ephemeral with no server-side state.
+async def get_jetstream_stats(deploy_id: str) -> dict:
+    """Poll JetStream stream state and consumer lag for backpressure visibility."""
+    if not os.getenv("NATS_HOST"):
+        return {"enabled": False, "stream": f"workflow_{deploy_id}", "messages": 0, "consumers": []}
+    nc = await _connect()
+    stream_name = f"workflow_{deploy_id}"
+    try:
+        js = nc.jetstream()
+        info = await js.stream_info(stream_name)
+        consumers_info = await js.consumers_info(stream_name)
+        return {
+            "enabled": True,
+            "stream": stream_name,
+            "messages": info.state.messages,
+            "bytes": info.state.bytes,
+            "consumer_count": info.state.consumer_count,
+            "consumers": [
+                {
+                    "name": c.name,
+                    "num_pending": c.num_pending,
+                    "num_ack_pending": c.num_ack_pending,
+                }
+                for c in consumers_info
+            ],
+        }
+    except Exception as exc:
+        return {"enabled": True, "stream": stream_name, "error": str(exc), "consumers": []}
+    finally:
+        await nc.close()
 
-    Kept to preserve the admin interface; when JetStream is added this will
-    delete the per-deploy stream.
-    """
-    return None
+
+async def unprovision_deployment(
+    deploy_id: str,
+    jetstream: Optional[bool] = None,
+) -> None:
+    """Clean up per-deploy JetStream stream when enabled; no-op for core NATS."""
+    if not _jetstream_enabled(jetstream) or not os.getenv("NATS_HOST"):
+        return None
+    nc = await _connect()
+    try:
+        js = nc.jetstream()
+        try:
+            await js.delete_stream(f"workflow_{deploy_id}")
+        except Exception:
+            pass
+    finally:
+        await nc.close()

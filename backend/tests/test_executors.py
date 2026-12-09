@@ -119,6 +119,7 @@ class TestLocalDockerExecutor:
             env_vars={},
             cpu=2.0,
             memory_mb=1024,
+            gpu="1",
             network="test-net",
             ports={3000: 8080},
         )
@@ -128,6 +129,8 @@ class TestLocalDockerExecutor:
         assert "2.0" in captured_cmd
         assert "--memory" in captured_cmd
         assert "1024m" in captured_cmd
+        assert "--gpus" in captured_cmd
+        assert "1" in captured_cmd
         assert "--network" in captured_cmd
         assert "test-net" in captured_cmd
         assert "-p" in captured_cmd

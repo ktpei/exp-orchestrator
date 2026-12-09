@@ -120,6 +120,53 @@ async def test_unprovision_deployment_is_noop():
 
 
 @pytest.mark.asyncio
+async def test_jetstream_provision_stats_and_unprovision(monkeypatch):
+    import broker_admin as ba
+
+    monkeypatch.setenv("NATS_HOST", "localhost")
+    monkeypatch.setenv("NATS_PORT", "4222")
+    monkeypatch.setenv("NATS_JETSTREAM", "1")
+
+    js = AsyncMock()
+    js.add_stream = AsyncMock()
+    js.delete_stream = AsyncMock()
+    js.stream_info = AsyncMock(
+        return_value=type(
+            "Info",
+            (),
+            {"state": type("St", (), {"messages": 3, "bytes": 120, "consumer_count": 1})()},
+        )()
+    )
+    js.consumers_info = AsyncMock(
+        return_value=[type("Con", (), {"name": "c1", "num_pending": 2, "num_ack_pending": 1})()]
+    )
+
+    nc = AsyncMock()
+    nc.jetstream = lambda: js
+    nc.close = AsyncMock()
+
+    async def fake_connect(*args, **kwargs):
+        return nc
+
+    monkeypatch.setattr(ba, "nats", type("M", (), {"connect": fake_connect}))
+
+    res = await ba.provision_deployment("js123", jetstream=True)
+    assert res.workspace == "workflow_js123"
+    js.add_stream.assert_awaited_once()
+    cfg = js.add_stream.call_args.args[0]
+    assert cfg.name == "workflow_js123"
+    assert "deploy.js123.>" in cfg.subjects
+
+    stats = await ba.get_jetstream_stats("js123")
+    assert stats["enabled"] is True
+    assert stats["messages"] == 3
+    assert stats["consumers"][0]["num_pending"] == 2
+
+    await ba.unprovision_deployment("js123", jetstream=True)
+    js.delete_stream.assert_awaited_once_with("workflow_js123")
+
+
+@pytest.mark.asyncio
 async def test_provision_returns_public_host_when_set(monkeypatch):
     import broker_admin as ba
 

@@ -20,6 +20,8 @@ class LocalDockerExecutor(Executor):
             cmd.extend(["--cpus", str(spec.cpu)])
         if spec.memory_mb:
             cmd.extend(["--memory", f"{spec.memory_mb}m"])
+        if spec.gpu:
+            cmd.extend(["--gpus", str(spec.gpu)])
         for container_port, host_port in spec.ports.items():
             cmd.extend(["-p", f"{host_port}:{container_port}"])
         for key, value in spec.env_vars.items():
